@@ -184,3 +184,79 @@ test('if the session never sticks, the app stops after one login redirect', asyn
   await page.waitForTimeout(1_000)
   expect(authorize).toHaveLength(1)
 })
+
+test('the session survives a page reload', async ({ page, context }) => {
+  await mockAuthorize(context)
+  await page.goto('/dashboard')
+  await expect(page.getByTestId('user-name')).toHaveText(USER.name)
+  await page.reload()
+  await expect(page.getByTestId('user-name')).toHaveText(USER.name)
+})
+
+test('the protected API refuses a signed-out caller', async ({ request }) => {
+  const res = await request.get('/api/profile')
+  expect(res.status()).toBe(401)
+  expect(await res.text()).not.toContain(USER.email)
+})
+
+test('logging out in one tab is picked up by another tab on focus', async ({ context }) => {
+  await mockAuthorize(context)
+  const tabA = await context.newPage()
+  await tabA.goto('/')
+  await tabA.getByRole('button', { name: 'Log in with SSO' }).click()
+  await expect(tabA.getByTestId('user-name')).toHaveText(USER.name)
+
+  const tabB = await context.newPage()
+  await tabB.goto('/')
+  await expect(tabB.getByRole('heading', { name: `Welcome back, ${USER.name}` })).toBeVisible()
+
+  await tabA.getByRole('button', { name: 'Log out' }).click()
+  await expect(tabA.getByRole('button', { name: 'Log in with SSO' })).toBeVisible()
+
+  // Tab B still shows the old state until it is used again; then it re-checks.
+  await tabB.waitForTimeout(5_200) // past the 5 s focus throttle
+  await tabB.bringToFront()
+  await tabB.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(tabB.getByRole('button', { name: 'Log in with SSO' })).toBeVisible()
+})
+
+test('a login the identity provider refuses fails safely, without echoing its text', async ({
+  page,
+  context,
+}) => {
+  // The IdP sends the user back with an error and attacker-controllable text.
+  await context.route(`${APP}/auth/login**`, async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 })
+    const q = new URL(response.headers().location ?? '').searchParams
+    const back = new URL(q.get('redirect_uri')!)
+    back.searchParams.set('error', 'access_denied')
+    back.searchParams.set('error_description', '<script>window.__pwned=1</script>')
+    back.searchParams.set('state', q.get('state')!)
+    await route.fulfill({ response, headers: { ...response.headers(), location: back.toString() } })
+  })
+  const res = await page.goto('/auth/login')
+  expect(res?.status()).toBe(400)
+  const body = await page.content()
+  expect(body).toContain('authentication_failed')
+  expect(body).not.toContain('<script>window.__pwned')
+  expect(await page.evaluate(() => (window as { __pwned?: number }).__pwned)).toBeUndefined()
+  expect((await sessionOf(page)).body.isAuthenticated).toBe(false)
+})
+
+test('when the API is down, the app says so and does not loop to login', async ({
+  page,
+  context,
+}) => {
+  let loginHits = 0
+  await context.route(`${APP}/auth/session`, (route) => route.abort('connectionrefused'))
+  await context.route(`${APP}/auth/login**`, (route) => {
+    loginHits++
+    return route.abort()
+  })
+  await page.goto('/')
+  await expect(page.getByText('Could not reach the API (network_error).')).toBeVisible()
+  await page.goto('/dashboard')
+  await expect(page.getByText('login did not complete')).toBeVisible()
+  await page.waitForTimeout(1_000)
+  expect(loginHits).toBe(0)
+})
