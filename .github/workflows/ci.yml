@@ -20,7 +20,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      # npm install until the lockfile is committed (after the SDK releases are on npm).
+      - run: npm install
       - run: npm run typecheck
       - run: npm run build
       - run: npx playwright install --with-deps chromium
